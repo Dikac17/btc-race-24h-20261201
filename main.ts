@@ -1,9 +1,13 @@
 // btc-race-24h-20261201 — trend rider all-in with a wide trailing stop.
 // Protocol: agent-fun/bars-replay/v1 (NDJSON on stdin/stdout).
 // Strategy: EMA12 > EMA48 and 60-bar return > 0 -> buy all-in (max 2 filled
-// entries). Exit the whole position on a 100 bps trailing stop from the peak
+// entries), unless the entry bar's close already spiked >25 bps above its
+// own open. Exit the whole position on a 100 bps trailing stop from the peak
 // close since entry, or a -150 bps hard stop on cost. 30-batch cooldown after
 // a filled sell; equity drawdown guard at 2.5% from peak equity.
+// The trailing peak is set only once the filled position is first observed
+// in the account, never at decision time, so a rejected buy cannot leave a
+// stale peak behind.
 // Deterministic: no clock, no randomness, no network, no file I/O. All state
 // comes from harness messages only.
 import * as readline from "node:readline";
@@ -111,6 +115,7 @@ const EMA_SLOW = 48;
 const LOOKBACK_BARS = 60;
 const TRAIL_BPS = 100;
 const HARD_STOP_BPS = -150;
+const SPIKE_BPS = 25; // skip an entry if this bar's close ran >25 bps above its open
 const MAX_ENTRIES = 2;
 const COOLDOWN_BARS = 30;
 const FALLBACK_BATCHES = 960;
@@ -203,6 +208,11 @@ function handleBatch(msg: BatchMsg): Order[] {
       buyPending = false;
     } else if (fill.side === "buy" && fill.status === "rejected") {
       buyPending = false;
+      // The buy never filled, so no position exists and any peak
+      // recorded before the decision is stale: clear it so the next
+      // filled entry starts its trailing stop from its own first
+      // observed close instead of inheriting an old, higher peak.
+      peakClose = null;
     } else if (fill.side === "sell" && fill.status === "filled") {
       sellPending = false;
       cooldownUntilSeq = seq + COOLDOWN_BARS;
@@ -238,11 +248,14 @@ function handleBatch(msg: BatchMsg): Order[] {
     peakClose = null;
   }
 
-  // Record the latest close for this batch (last CBBTC bar wins).
+  // Record the latest close (and open, from the same bar) for this batch
+  // (last CBBTC bar wins).
   let closeUsd: number | null = null;
+  let openUsd: number | null = null;
   for (const bar of msg.bars || []) {
     if (bar.symbol === SYMBOL) {
       closeUsd = Number(bar.c) / PRICE_SCALE;
+      openUsd = Number(bar.o) / PRICE_SCALE;
     }
   }
   if (closeUsd === null || !(closeUsd > 0)) {
@@ -315,6 +328,12 @@ function handleBatch(msg: BatchMsg): Order[] {
   if (!(emaFast > emaSlow)) {
     return orders;
   }
+  // Do not chase a spike: if this bar's close already ran more than
+  // SPIKE_BPS above its own open, the fill at the next bar's open
+  // would likely be worse. Skip the entry and wait for the next signal.
+  if (openUsd !== null && openUsd > 0 && closeUsd > openUsd * (1 + SPIKE_BPS / 10000)) {
+    return orders;
+  }
   const relaxed = batchesSeen >= FALLBACK_BATCHES && entriesFilled === 0;
   if (!relaxed) {
     const r = r60Bps(closeUsd);
@@ -340,7 +359,13 @@ function handleBatch(msg: BatchMsg): Order[] {
     max_slippage_bps: MAX_SLIPPAGE_BPS,
   });
   buyPending = true;
-  peakClose = closeUsd;
+  // NB: peakClose is deliberately NOT set here. The buy only fills at
+  // the next bar's open and may be rejected, so a peak recorded at
+  // decision time would be stale: if the fill is rejected and a later
+  // buy fills lower, the old higher peak could trip the 100 bps
+  // trailing stop on the very next batch. peakClose is instead set
+  // from the close of the first batch where the position is actually
+  // visible (position branch above, peakClose === null case).
   return orders;
 }
 
